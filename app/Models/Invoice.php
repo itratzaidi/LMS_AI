@@ -1,0 +1,200 @@
+<?php
+
+namespace App\Models;
+
+use App\Models\Concerns\BelongsToCampus;
+use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+
+class Invoice extends Model
+{
+    use BelongsToCampus, HasFactory;
+
+    public const UNPAID = ['pending', 'partial', 'overdue'];
+
+    protected $fillable = [
+        'institution_id','campus_id','student_id','fee_type_id','academic_year_id','semester_id',
+        'invoice_number','amount','discount','fine','net_amount','due_date','status','notes',
+        'billing_month','late_fine','late_fine_waived',
+    ];
+    protected $casts = ['due_date' => 'date', 'amount' => 'decimal:2', 'net_amount' => 'decimal:2',
+        'billing_month' => 'date', 'late_fine' => 'decimal:2', 'late_fine_waived' => 'boolean'];
+
+    public function institution()  { return $this->belongsTo(Institution::class); }
+    public function student()      { return $this->belongsTo(Student::class); }
+    public function feeType()      { return $this->belongsTo(FeeType::class); }
+    public function academicYear() { return $this->belongsTo(AcademicYear::class); }
+    public function semester()     { return $this->belongsTo(Semester::class); }
+    public function items()        { return $this->hasMany(InvoiceItem::class); }
+    public function payments()     { return $this->hasMany(Payment::class); }
+
+    /** The campus that billed it, which stays the same if the student moves later. */
+    protected function defaultCampusId(): ?int
+    {
+        return $this->student?->campus_id;
+    }
+
+    /** Unpaid invoices past their due date, whatever their stored status says. */
+    public function scopeOverdue($query)
+    {
+        return $query->unpaid()->whereDate('due_date', '<', today());
+    }
+
+    public function scopeUnpaid($query)
+    {
+        return $query->whereIn('status', self::UNPAID);
+    }
+
+    /** Status to show people: an unpaid invoice becomes overdue once its due date passes. */
+    public function getDisplayStatusAttribute(): string
+    {
+        return $this->isOverdue() ? 'overdue' : $this->status;
+    }
+
+    public function isOverdue(): bool
+    {
+        return in_array($this->status, self::UNPAID, true) && $this->due_date->lt(today());
+    }
+
+    /** Loads the paid total with the invoices, so a list does not run one query per row. */
+    public function scopeWithPaid($query)
+    {
+        return $query->withSum(['payments as paid_total' => fn ($q) => $q->where('status', 'success')], 'amount');
+    }
+
+    /** What the bill is for: "January 2027 Fees", or the name of its one fee. */
+    public function getTitleAttribute(): string
+    {
+        return $this->billing_month ? $this->billing_month->format('F Y') . ' Fees' : ($this->feeType->name ?? 'Fees');
+    }
+
+    /** What parents type in their bank or wallet app. Empty when the school does not take 1BILL. */
+    public function oneBillNumber(): ?string
+    {
+        return $this->institution->takesOneBill() ? $this->institution->onebill_prefix . self::referenceFor($this->id) : null;
+    }
+
+    /** The id and a check digit, so one mistyped digit does not find another family's challan. */
+    public static function referenceFor(int $id): string
+    {
+        $digits = str_pad((string) $id, 9, '0', STR_PAD_LEFT);
+
+        return $digits . self::checkDigit($digits);
+    }
+
+    public static function idFromReference(string $reference): ?int
+    {
+        return preg_match('/^\d{10,14}$/', $reference) && self::checkDigit(substr($reference, 0, -1)) === substr($reference, -1)
+            ? (int) substr($reference, 0, -1)
+            : null;
+    }
+
+    /** Luhn, the same check that bank cards use. */
+    private static function checkDigit(string $digits): string
+    {
+        $sum = 0;
+        foreach (array_reverse(str_split($digits)) as $position => $digit) {
+            $value = (int) $digit * ($position % 2 === 0 ? 2 : 1);
+            $sum  += $value > 9 ? $value - 9 : $value;
+        }
+
+        return (string) ((10 - $sum % 10) % 10);
+    }
+
+    /** @return Collection<int, array{name: string, amount: string}> */
+    public function lines(): Collection
+    {
+        return $this->items->isEmpty()
+            ? collect([['name' => $this->title, 'amount' => $this->amount]])
+            : $this->items->map(fn (InvoiceItem $item) => ['name' => $item->name, 'amount' => $item->amount]);
+    }
+
+    /**
+     * Set the late fine the school's rule gives on a date. It is worked out afresh each time, so running
+     * it twice adds nothing, and a payment made last week is judged by last week's fine.
+     */
+    public function updateLateFine(CarbonInterface $on): bool
+    {
+        $school = $this->institution;
+
+        if ($this->late_fine_waived || !in_array($this->status, self::UNPAID, true)
+            || $school->late_fine_type === 'none' || $this->due_date->lt($school->late_fine_from)) {
+            return false;
+        }
+
+        $daysLate = max(0, (int) $this->due_date->diffInDays($on->copy()->startOfDay()) - $school->late_fine_grace_days);
+        $fine     = match (true) {
+            $daysLate === 0                     => 0,
+            $school->late_fine_type === 'fixed' => (float) $school->late_fine_amount,
+            default                             => min($daysLate * $school->late_fine_amount, $school->late_fine_max ?? INF),
+        };
+
+        $before = (float) $this->amount - (float) $this->discount + (float) $this->fine;
+        // Never drop below what the family has already paid.
+        $this->late_fine  = round(max($fine, $this->amountPaid() - $before), 2);
+        $this->net_amount = round($before + (float) $this->late_fine, 2);
+
+        return $this->isDirty() && $this->save();
+    }
+
+    /** Bring late fines up to date for one school, or for all of them. Returns how many invoices changed. */
+    public static function applyLateFines(?Institution $school = null): int
+    {
+        $changed = 0;
+
+        self::overdue()
+            ->whereHas('institution', fn ($q) => $q->where('late_fine_type', '!=', 'none'))
+            ->when($school, fn ($q) => $q->where('institution_id', $school->id))
+            ->select('id')
+            ->chunkById(200, function ($invoices) use (&$changed) {
+                foreach ($invoices as $invoice) {
+                    // Locked, so a payment being recorded at the same moment is not overwritten.
+                    $changed += (int) DB::transaction(fn () => self::whereKey($invoice->id)->lockForUpdate()->first()?->updateLateFine(today()) ?? false);
+                }
+            });
+
+        return $changed;
+    }
+
+    /** Everything the printed challan needs, including what each student still owes from before. */
+    public static function printData(EloquentCollection $invoices): array
+    {
+        $invoices->load(['student.user', 'student.gradeLevel', 'student.guardians.user', 'items', 'feeType', 'campus', 'institution', 'payments']);
+
+        $arrears = self::whereIn('student_id', $invoices->pluck('student_id'))->unpaid()->withPaid()->get()->groupBy('student_id');
+
+        return [
+            'invoices' => $invoices->sortBy([['student.gradeLevel.order', 'asc'], ['student.user.name', 'asc']]),
+            'arrears'  => $invoices->mapWithKeys(fn (self $invoice) => [$invoice->id => $arrears->get($invoice->student_id, collect())
+                ->filter(fn (self $other) => !$other->is($invoice) && $other->due_date->lt($invoice->due_date))
+                ->sum(fn (self $other) => $other->amountDue())]),
+        ];
+    }
+
+    public function amountPaid(): float
+    {
+        if (array_key_exists('paid_total', $this->attributes)) {
+            return (float) $this->attributes['paid_total'];
+        }
+
+        return (float) $this->payments()->where('status','success')->sum('amount');
+    }
+
+    public function amountDue(): float
+    {
+        return max(0, round((float) $this->net_amount - $this->amountPaid(), 2));
+    }
+
+    protected static function booted()
+    {
+        static::creating(function (Invoice $invoice) {
+            if (empty($invoice->invoice_number)) {
+                $invoice->invoice_number = 'INV-' . strtoupper(uniqid());
+            }
+        });
+    }
+}

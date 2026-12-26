@@ -1,0 +1,39 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+
+class Payment extends Model
+{
+    use HasFactory;
+
+    /** Ways the school office can receive money, stored in the "gateway" column. */
+    public const OFFICE_METHODS = [
+        'cash'          => 'Cash',
+        'bank_transfer' => 'Bank transfer',
+        'cheque'        => 'Cheque',
+        'mobile_wallet' => 'Mobile wallet',
+    ];
+
+    public function getReceiptNumberAttribute(): string
+    {
+        return 'RCT-' . str_pad($this->id, 6, '0', STR_PAD_LEFT);
+    }
+
+    public function getMethodLabelAttribute(): string
+    {
+        return $this->gateway === '1bill' ? '1BILL' : self::OFFICE_METHODS[$this->gateway] ?? ucfirst($this->gateway ?? 'Payment');
+    }
+
+    protected $fillable = [
+        'invoice_id','payment_method_id','processed_by','transaction_id',
+        'amount','currency','status','gateway','gateway_response','paid_at','receipt',
+    ];
+    protected $casts = ['paid_at' => 'datetime', 'gateway_response' => 'array', 'amount' => 'decimal:2'];
+
+    public function invoice()       { return $this->belongsTo(Invoice::class); }
+    public function paymentMethod() { return $this->belongsTo(PaymentMethod::class); }
+    public function processedBy()   { return $this->belongsTo(User::class, 'processed_by'); }
+}
